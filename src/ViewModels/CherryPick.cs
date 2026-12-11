@@ -1,4 +1,6 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
@@ -43,6 +45,23 @@ namespace SourceGit.ViewModels
             set;
         }
 
+        public bool CreateNewBranch
+        {
+            get => _createNewBranch;
+            set
+            {
+                if (SetProperty(ref _createNewBranch, value))
+                    ValidateProperty(_newBranchName, nameof(NewBranchName));
+            }
+        }
+
+        [CustomValidation(typeof(CherryPick), nameof(ValidateNewBranchName))]
+        public string NewBranchName
+        {
+            get => _newBranchName;
+            set => SetProperty(ref _newBranchName, value, true);
+        }
+
         public CherryPick(Repository repo, List<Models.Commit> targets)
         {
             _repo = repo;
@@ -52,6 +71,7 @@ namespace SourceGit.ViewModels
             MainlineForMergeCommit = 0;
             AppendSourceToMessage = true;
             AutoCommit = true;
+            _newBranchName = MakeDefaultNewBranchName();
         }
 
         public CherryPick(Repository repo, Models.Commit merge, List<Models.Commit> parents)
@@ -63,6 +83,27 @@ namespace SourceGit.ViewModels
             MainlineForMergeCommit = 0;
             AppendSourceToMessage = true;
             AutoCommit = true;
+            _newBranchName = MakeDefaultNewBranchName();
+        }
+
+        public static ValidationResult ValidateNewBranchName(string name, ValidationContext ctx)
+        {
+            if (ctx.ObjectInstance is not CherryPick picker)
+                return new ValidationResult("Missing runtime context to cherry-pick!");
+
+            if (!picker._createNewBranch)
+                return ValidationResult.Success;
+
+            if (!Models.RefName.IsValidBranchName(name))
+                return new ValidationResult("Bad branch name format!");
+
+            foreach (var b in picker._repo.Branches)
+            {
+                if (b.IsLocal && b.Name.Equals(name, StringComparison.Ordinal))
+                    return new ValidationResult("A branch with same name already exists!");
+            }
+
+            return ValidationResult.Success;
         }
 
         public override async Task<bool> Sure()
@@ -73,6 +114,31 @@ namespace SourceGit.ViewModels
 
             var log = _repo.CreateLog("Cherry-Pick");
             Use(log);
+
+            if (_createNewBranch)
+            {
+                var current = _repo.CurrentBranch;
+                var created = await new Commands.Checkout(_repo.FullPath)
+                    .Use(log)
+                    .BranchAsync(_newBranchName, "HEAD", false, false);
+
+                if (!created)
+                {
+                    log.Complete();
+                    _repo.MarkWorkingCopyDirtyManually();
+                    return false;
+                }
+
+                _repo.RefreshAfterCreateBranch(new Models.Branch()
+                {
+                    Name = _newBranchName,
+                    FullName = $"refs/heads/{_newBranchName}",
+                    CommitterDate = current?.CommitterDate ?? 0,
+                    Head = current?.Head ?? string.Empty,
+                    IsLocal = true,
+                    Upstream = string.Empty,
+                }, true);
+            }
 
             if (IsMergeCommit)
             {
@@ -114,6 +180,20 @@ namespace SourceGit.ViewModels
             return true;
         }
 
+        private string MakeDefaultNewBranchName()
+        {
+            var sha = Targets[0].SHA;
+            var name = $"cherry-pick/{(sha.Length > 10 ? sha.Substring(0, 10) : sha)}";
+
+            var current = _repo.CurrentBranch;
+            if (current is { IsLocal: true, IsDetachedHead: false })
+                name = $"{name}-to-{current.Name}";
+
+            return name;
+        }
+
         private readonly Repository _repo = null;
+        private bool _createNewBranch = false;
+        private string _newBranchName = string.Empty;
     }
 }
